@@ -8,6 +8,8 @@ const originalGetAttribute = Element.prototype.getAttribute; // 保存原始 get
 
 const inflightFetches = new Map();
 const objectUrlCache = new Map();
+const objectUrlPromises = new Map();
+const MAX_OBJECT_URLS = 100;
 
 // 1. 全局配置状态机
 window.FastLoadConfig = {
@@ -21,6 +23,7 @@ window.FastLoadConfig = {
                 URL.revokeObjectURL(objectUrl);
             }
             objectUrlCache.clear();
+            objectUrlPromises.clear();
             inflightFetches.clear();
         }
     }
@@ -30,12 +33,7 @@ function canonicalizeUrl(urlStr) {
     try {
         const url = new URL(urlStr, window.location.origin);
         if (url.pathname === '/view' || url.pathname === '/api/view') {
-            const params = new URLSearchParams();
-            for (const key of ["filename", "subfolder", "type", "preview", "channel"]) {
-                if (url.searchParams.has(key)) {
-                    params.set(key, url.searchParams.get(key));
-                }
-            }
+            const params = new URLSearchParams(url.searchParams);
             params.sort();
             return `/api/view?${params.toString()}`;
         }
@@ -63,29 +61,68 @@ window.fetch = async function (input, init) {
             return response.clone(); 
         }
         
-        const fetchPromise = (async () => {
-            try {
-                return await originalFetch(canonical, init);
-            } catch (err) {
-                inflightFetches.delete(canonical);
-                throw err;
-            }
-        })();
+        const fetchPromise = originalFetch(canonical, init);
         
         inflightFetches.set(canonical, fetchPromise);
         
-        fetchPromise.finally(() => {
-            setTimeout(() => {
+        const cleanup = () => {
+            if (inflightFetches.get(canonical) === fetchPromise) {
                 inflightFetches.delete(canonical);
+            }
+        };
+        fetchPromise.then(() => {
+            setTimeout(() => {
+                if (inflightFetches.get(canonical) === fetchPromise) {
+                    inflightFetches.delete(canonical);
+                }
             }, 1000);
-        });
+        }, cleanup);
         
-        const response = await fetchPromise;
-        return response.clone();
+        try {
+            const response = await fetchPromise;
+            return response.clone();
+        } catch (err) {
+            cleanup();
+            throw err;
+        }
     }
     
     return originalFetch.apply(this, arguments);
 };
+
+async function loadObjectUrl(canonical) {
+    if (objectUrlCache.has(canonical)) {
+        return objectUrlCache.get(canonical);
+    }
+    if (objectUrlPromises.has(canonical)) {
+        return objectUrlPromises.get(canonical);
+    }
+    const promise = window.fetch(canonical)
+        .then(res => {
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            return res.blob();
+        })
+        .then(blob => {
+            if (!window.FastLoadConfig.imageMergeEnabled) {
+                return null;
+            }
+            const objectUrl = URL.createObjectURL(blob);
+            objectUrlCache.set(canonical, objectUrl);
+            while (objectUrlCache.size > MAX_OBJECT_URLS) {
+                const firstKey = objectUrlCache.keys().next().value;
+                URL.revokeObjectURL(objectUrlCache.get(firstKey));
+                objectUrlCache.delete(firstKey);
+            }
+            return objectUrl;
+        })
+        .finally(() => {
+            if (objectUrlPromises.get(canonical) === promise) {
+                objectUrlPromises.delete(canonical);
+            }
+        });
+    objectUrlPromises.set(canonical, promise);
+    return promise;
+}
 
 // 3. 对其他插件透明的虚拟化 Image src 劫持
 Object.defineProperty(HTMLImageElement.prototype, 'src', {
@@ -102,15 +139,16 @@ Object.defineProperty(HTMLImageElement.prototype, 'src', {
         return originalGetSrc.call(this);
     },
     set(val) {
-        // 保存原始写入路径，用于伪装
-        this._originalSrc = val;
-        
         if (!window.FastLoadConfig.imageMergeEnabled) {
+            delete this._originalSrc;
             originalSetSrc.call(this, val);
             return;
         }
         
-        if (typeof val === 'string' && !val.includes('/view') && !val.includes('/api/view')) {
+        // 保存原始写入路径，用于伪装
+        this._originalSrc = val;
+
+        if (typeof val !== 'string' || (!val.includes('/view') && !val.includes('/api/view'))) {
             originalSetSrc.call(this, val);
             return;
         }
@@ -122,26 +160,19 @@ Object.defineProperty(HTMLImageElement.prototype, 'src', {
                 return;
             }
             
-            window.fetch(canonical)
-            .then(res => res.blob())
-            .then(blob => {
-                if (!window.FastLoadConfig.imageMergeEnabled) {
+            loadObjectUrl(canonical)
+            .then(objectUrl => {
+                if (this._originalSrc !== val) return;
+                if (!objectUrl) {
                     originalSetSrc.call(this, val);
                     return;
                 }
-                const objectUrl = URL.createObjectURL(blob);
-                objectUrlCache.set(canonical, objectUrl);
                 originalSetSrc.call(this, objectUrl);
-                
-                if (objectUrlCache.size > 100) {
-                    const firstKey = objectUrlCache.keys().next().value;
-                    const oldUrl = objectUrlCache.get(firstKey);
-                    URL.revokeObjectURL(oldUrl);
-                    objectUrlCache.delete(firstKey);
-                }
             })
             .catch(() => {
-                originalSetSrc.call(this, val);
+                if (this._originalSrc === val) {
+                    originalSetSrc.call(this, val);
+                }
             });
             return;
         }
@@ -167,13 +198,7 @@ window.FastLoadImageBridge = {
         if (!canonical || !window.FastLoadConfig.imageMergeEnabled) {
             return val;
         }
-        if (objectUrlCache.has(canonical)) {
-            return objectUrlCache.get(canonical);
-        }
-        const res = await window.fetch(canonical);
-        const blob = await res.blob();
-        const objectUrl = URL.createObjectURL(blob);
-        objectUrlCache.set(canonical, objectUrl);
-        return objectUrl;
+        const objectUrl = await loadObjectUrl(canonical);
+        return objectUrl || val;
     }
 };

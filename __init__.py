@@ -52,7 +52,11 @@ ENABLE_EXTENSIONS_CACHE = current_config.get("ext_cache", False)
 ENABLE_EXPERIMENTAL_STATIC_CACHE = current_config.get("max_cache", False)
 
 _API_CACHE_STORE = {}
+_API_LOCKS = {}
 _BOOT_SIGNATURE = uuid.uuid4().hex  # 重启即变的唯一签名
+_ENV_HASH_TTL = 5.0
+_env_hash_cache = (0.0, None)
+_env_hash_lock = asyncio.Lock()
 
 EXTS = {".js"}
 IGNORE = {".git", "__pycache__", "node_modules"}
@@ -92,8 +96,7 @@ def scan_dir(path, file_list):
     except OSError:
         pass
 
-def get_nodes_environment_hash():
-    """仅在 /object_info 缓存未命中时被调用，用于检测模型和节点的物理更新"""
+def _compute_nodes_environment_hash():
     hasher = hashlib.md5()
     hasher.update(_BOOT_SIGNATURE.encode())
     file_list = []
@@ -130,6 +133,22 @@ def get_nodes_environment_hash():
     return hasher.hexdigest()
 
 
+async def get_nodes_environment_hash():
+    global _env_hash_cache
+    now = time.monotonic()
+    expires, value = _env_hash_cache
+    if value is not None and now < expires:
+        return value
+    async with _env_hash_lock:
+        now = time.monotonic()
+        expires, value = _env_hash_cache
+        if value is not None and now < expires:
+            return value
+        value = await asyncio.to_thread(_compute_nodes_environment_hash)
+        _env_hash_cache = (time.monotonic() + _ENV_HASH_TTL, value)
+        return value
+
+
 # ======================================================================
 # 核心劫持 1：全局中间件 (静态资源极致 304 + 307 URL 规范化重定向)
 # ======================================================================
@@ -138,29 +157,30 @@ async def global_gzip_middleware(request: web.Request, handler):
     if not ENABLE_FASTLOAD:
         return await handler(request)
     
-    # 修复：防止针对 Vite 前端构件(/assets/)的强行 304 拦截导致模块挂起
     if ENABLE_EXPERIMENTAL_STATIC_CACHE and request.method == "GET":
         path = request.path
-        ext = os.path.splitext(path)[1].lower()
-        
         is_nocache = ("nocache" in request.query) or any(path.startswith(x) for x in NO_CACHE_API_LIST)
         if is_nocache:
             return await handler(request)
         
-        is_static_file = ext in STATIC_EXTS and not path.startswith(("/api/", "/internal/", "/assets/"))
-        is_allowed_api = path.startswith(ALLOWED_API_CACHE_PREFIXES)
-        is_extension_asset = "/extensions/" in path or "custom_nodes" in path
-        
-        if not ENABLE_EXTENSIONS_CACHE and is_extension_asset:
-            is_static_file = False
-            
-        if is_static_file or is_allowed_api:
+        if path.startswith(ALLOWED_API_CACHE_PREFIXES):
             if request.headers.get("If-None-Match") == _BOOT_SIGNATURE:
-                # 修复点：添加必要的 Response Headers 确保浏览器 ES Module 校验通过
                 return web.Response(status=304, headers={'ETag': _BOOT_SIGNATURE, 'Cache-Control': 'no-cache'})
         
     response = await handler(request)
     
+    if ENABLE_EXPERIMENTAL_STATIC_CACHE and request.method == "GET" and response.status == 200:
+        path = request.path
+        if path.startswith(ALLOWED_API_CACHE_PREFIXES):
+            response.headers.setdefault('ETag', _BOOT_SIGNATURE)
+            response.headers.setdefault('Cache-Control', 'no-cache')
+        elif path in ("/view", "/api/view"):
+            filename = request.query.get("filename", "")
+            if filename.startswith("blake3:"):
+                response.headers.setdefault("Cache-Control", "private, max-age=31536000, immutable")
+            elif isinstance(response, web.FileResponse):
+                response.headers.setdefault("Cache-Control", "private, no-cache")
+
     # 劫持 1：精准篡改补全词库的 no-store 行为
     if ENABLE_EXPERIMENTAL_STATIC_CACHE and ("comfyui-custom-scripts/js/autocompleter.js" in request.path.lower()):
         if isinstance(response, web.FileResponse):
@@ -183,25 +203,16 @@ async def global_gzip_middleware(request: web.Request, handler):
         filepath = getattr(response, '_path', None)
         if filepath:
             filepath_str = str(filepath)
+            is_view = request.path in ("/view", "/api/view")
             is_extension_asset = "/extensions/" in filepath_str or "custom_nodes" in filepath_str
-            is_nocache = ("nocache" in request.query) or any(filepath_str.startswith(x) for x in NO_CACHE_API_LIST)
+            is_nocache = ("nocache" in request.query) or any(request.path.startswith(x) for x in NO_CACHE_API_LIST)
             
             if (not ENABLE_EXTENSIONS_CACHE and is_extension_asset) or is_nocache:
                 return response
             
             if os.path.exists(filepath):
                 try:
-                    if ENABLE_EXPERIMENTAL_STATIC_CACHE and request.headers.get("If-None-Match") == _BOOT_SIGNATURE:
-                        return web.Response(
-                            status=304,
-                            headers={
-                                'ETag': _BOOT_SIGNATURE,
-                                'Cache-Control': 'no-cache'
-                            }
-                        )
-                    
-                    if ENABLE_EXPERIMENTAL_STATIC_CACHE:
-                        response.headers['ETag'] = _BOOT_SIGNATURE
+                    if ENABLE_EXPERIMENTAL_STATIC_CACHE and not is_view:
                         response.headers['Cache-Control'] = 'no-cache'
                         
                     content_type, _ = mimetypes.guess_type(filepath_str)
@@ -248,10 +259,8 @@ async def patched_stream_prepare(self, request):
         return await original_stream_prepare(self, request)
     
     try:
-        if ENABLE_EXPERIMENTAL_STATIC_CACHE and self.content_type in COMPRESSIBLE_TYPES:
-            self.headers["ETag"] = _BOOT_SIGNATURE
-            self.headers["Cache-Control"] = "no-cache"
-                    
+        if self.status in (204, 205, 304) or request.method == "HEAD":
+            self._compression = False
         elif "Content-Encoding" not in self.headers:
             content_type = getattr(self, 'content_type', '')
             if content_type in COMPRESSIBLE_TYPES:
@@ -288,40 +297,61 @@ def patched_add_routes(self, *args, **kwargs):
                         if not ENABLE_FASTLOAD:
                             return await handler_opt(request)
                                                 
-                        global _API_CACHE_STORE
                         start_time = time.time()
-                        current_hash = get_nodes_environment_hash()
-                        
                         accept_encoding = request.headers.get("Accept-Encoding", "").lower()
                         supports_gzip = "gzip" in accept_encoding
-                        
-                        if request.headers.get('If-None-Match') == current_hash:
-                            logger.info(f"[FastLoad] Hit browser ETag for {path_key} ({(time.time() - start_time)*1000:.2f}ms)")
-                            return web.Response(status=304)
-                        
-                        cache_entry = _API_CACHE_STORE.get(path_key)
-                        if cache_entry and cache_entry["hash"] == current_hash:
+                        if_none_match = request.headers.get('If-None-Match')
+                        current_hash = await get_nodes_environment_hash()
+
+                        def build_cached_response(cache_entry):
+                            headers = {'ETag': current_hash, 'Cache-Control': 'no-cache', 'Vary': 'Accept-Encoding'}
                             if supports_gzip and cache_entry["gzip"] is not None:
                                 logger.info(f"[FastLoad] Hit Gzip cache for {path_key} ({(time.time() - start_time)*1000:.2f}ms)")
+                                headers['Content-Encoding'] = 'gzip'
                                 return web.Response(
                                     body=cache_entry["gzip"],
                                     content_type='application/json',
-                                    headers={'ETag': current_hash, 'Content-Encoding': 'gzip'}
+                                    headers=headers
                                 )
                             elif cache_entry["raw"] is not None:
                                 logger.info(f"[FastLoad] Hit RAW cache for {path_key} ({(time.time() - start_time)*1000:.2f}ms)")
                                 return web.Response(
                                     body=cache_entry["raw"],
                                     content_type='application/json',
-                                    headers={'ETag': current_hash}
+                                    headers=headers
                                 )
+                            return None
                         
-                        logger.warning(f"[FastLoad] Cache miss for {path_key}. Generating...")
-                        response = await handler_opt(request)
+                        if if_none_match == current_hash:
+                            logger.info(f"[FastLoad] Hit browser ETag for {path_key} ({(time.time() - start_time)*1000:.2f}ms)")
+                            return web.Response(status=304, headers={'ETag': current_hash, 'Cache-Control': 'no-cache'})
                         
-                        if response.status == 200:
-                            raw_data = None
+                        cache_entry = _API_CACHE_STORE.get(path_key)
+                        if cache_entry and cache_entry["hash"] == current_hash:
+                            cached_resp = build_cached_response(cache_entry)
+                            if cached_resp is not None:
+                                return cached_resp
+
+                        lock = _API_LOCKS.setdefault(path_key, asyncio.Lock())
+                        async with lock:
+                            current_hash = await get_nodes_environment_hash()
+                            if if_none_match == current_hash:
+                                logger.info(f"[FastLoad] Hit browser ETag for {path_key} ({(time.time() - start_time)*1000:.2f}ms)")
+                                return web.Response(status=304, headers={'ETag': current_hash, 'Cache-Control': 'no-cache'})
+
+                            cache_entry = _API_CACHE_STORE.get(path_key)
+                            if cache_entry and cache_entry["hash"] == current_hash:
+                                cached_resp = build_cached_response(cache_entry)
+                                if cached_resp is not None:
+                                    return cached_resp
+
+                            logger.warning(f"[FastLoad] Cache miss for {path_key}. Generating...")
+                            response = await handler_opt(request)
                             
+                            if response.status != 200:
+                                return response
+
+                            raw_data = None
                             if hasattr(response, 'body') and response.body is not None:
                                 raw_data = response.body
                                 if isinstance(raw_data, str):
@@ -336,16 +366,20 @@ def patched_add_routes(self, *args, **kwargs):
                                     except Exception as e:
                                         logger.error(f"[FastLoad] Failed to read FileResponse path {filepath}: {e}")
                                         
-                            if raw_data is not None:
-                                gzipped_data = gzip.compress(raw_data, compresslevel=6)
-                                content_type = getattr(response, 'content_type', 'application/json')
-                                
-                                _API_CACHE_STORE[path_key] = {
-                                    "raw": raw_data,
-                                    "gzip": gzipped_data,
-                                    "hash": current_hash,
-                                    "content_type": content_type
-                                }
+                            if raw_data is None:
+                                response.headers.setdefault('ETag', current_hash)
+                                response.headers.setdefault('Cache-Control', 'no-cache')
+                                return response
+
+                            gzipped_data = gzip.compress(raw_data, compresslevel=6)
+                            content_type = getattr(response, 'content_type', 'application/json')
+
+                            _API_CACHE_STORE[path_key] = {
+                                "raw": raw_data,
+                                "gzip": gzipped_data,
+                                "hash": current_hash,
+                                "content_type": content_type
+                            }
                             
                             raw_mb = len(raw_data) / 1024 / 1024
                             zip_mb = len(gzipped_data) / 1024 / 1024
@@ -355,13 +389,13 @@ def patched_add_routes(self, *args, **kwargs):
                                 return web.Response(
                                     body=gzipped_data,
                                     content_type='application/json',
-                                    headers={'ETag': current_hash, 'Content-Encoding': 'gzip'}
+                                    headers={'ETag': current_hash, 'Cache-Control': 'no-cache', 'Vary': 'Accept-Encoding', 'Content-Encoding': 'gzip'}
                                 )
                             else:
                                 response.headers['ETag'] = current_hash
+                                response.headers['Cache-Control'] = 'no-cache'
+                                response.headers['Vary'] = 'Accept-Encoding'
                                 return response
-                            
-                        return response
                     return cached_handler
                 
                 route._handler = create_cached_handler(original_handler, route_path)
