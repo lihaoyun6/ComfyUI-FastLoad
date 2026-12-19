@@ -43,14 +43,24 @@ function canonicalizeUrl(urlStr) {
 
 // 2. 劫持 fetch
 window.fetch = async function (input, init) {
-    if (!window.FastLoadConfig.imageMergeEnabled) {
-        return originalFetch.apply(this, arguments);
+    let urlStr = typeof input === 'string' ? input : (input instanceof Request ? input.url : null);
+
+    // ComfyUI 前端请求 /object_info 时硬编码了 cache: "no-store", 改为 no-cache 以允许 ETag 304 复用
+    if (init && init.cache === 'no-store' && urlStr && (!init.method || init.method.toUpperCase() === 'GET')) {
+        try {
+            const url = new URL(urlStr, window.location.origin);
+            if (url.pathname === '/object_info' || url.pathname === '/api/object_info') {
+                init = { ...init, cache: 'no-cache' };
+            }
+        } catch (e) {}
     }
     
-    let urlStr = typeof input === 'string' ? input : (input instanceof Request ? input.url : null);
+    if (!window.FastLoadConfig.imageMergeEnabled) {
+        return originalFetch.call(this, input, init);
+    }
     
     if (!urlStr || (!urlStr.includes('/view') && !urlStr.includes('/api/view'))) {
-        return originalFetch.apply(this, arguments);
+        return originalFetch.call(this, input, init);
     }
     
     const canonical = canonicalizeUrl(urlStr);
@@ -87,7 +97,7 @@ window.fetch = async function (input, init) {
         }
     }
     
-    return originalFetch.apply(this, arguments);
+    return originalFetch.call(this, input, init);
 };
 
 async function loadObjectUrl(canonical) {
