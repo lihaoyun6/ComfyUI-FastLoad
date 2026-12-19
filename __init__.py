@@ -1,4 +1,5 @@
 import os
+import re
 import gzip
 import time
 import json
@@ -54,20 +55,23 @@ ENABLE_EXPERIMENTAL_STATIC_CACHE = current_config.get("max_cache", False)
 _API_CACHE_STORE = {}
 _API_LOCKS = {}
 _BOOT_SIGNATURE = uuid.uuid4().hex  # 重启即变的唯一签名
-_ENV_HASH_TTL = 5.0
+_ENV_HASH_TTL = 30.0
 _env_hash_cache = (0.0, None)
+_env_hash_refresh_task = None
 _env_hash_lock = asyncio.Lock()
+HASHED_ASSET_RE = re.compile(r'-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$')
 
 EXTS = {".js"}
 IGNORE = {".git", "__pycache__", "node_modules"}
 TARGET_CACHE_ROUTES = {
-    "/object_info", "/api/object_info"
+    "/object_info", "/api/object_info",
+    "/extensions", "/api/extensions"
 }
 ALLOWED_API_CACHE_PREFIXES = (
     "/api/global_subgraphs/", "/global_subgraphs/", "/api/pysssss/autocomplete"
 )
 NO_CACHE_API_LIST = (
-    "/api/userdata", "/assets/", "/apps", "/appbuilder/fast_object_info"
+    "/api/userdata", "/apps", "/appbuilder/fast_object_info"
 )
 COMPRESSIBLE_TYPES = {
     "text/plain", "text/css", "text/html",
@@ -133,16 +137,30 @@ def _compute_nodes_environment_hash():
     return hasher.hexdigest()
 
 
+async def _refresh_env_hash():
+    global _env_hash_cache, _env_hash_refresh_task
+    try:
+        async with _env_hash_lock:
+            value = await asyncio.to_thread(_compute_nodes_environment_hash)
+            _env_hash_cache = (time.monotonic() + _ENV_HASH_TTL, value)
+    except Exception as e:
+        logger.error(f"[FastLoad] Failed to refresh environment hash: {e}")
+    finally:
+        _env_hash_refresh_task = None
+
+
 async def get_nodes_environment_hash():
-    global _env_hash_cache
+    global _env_hash_cache, _env_hash_refresh_task
     now = time.monotonic()
     expires, value = _env_hash_cache
-    if value is not None and now < expires:
+    if value is not None:
+        if now >= expires and _env_hash_refresh_task is None:
+            _env_hash_refresh_task = asyncio.create_task(_refresh_env_hash())
         return value
     async with _env_hash_lock:
         now = time.monotonic()
         expires, value = _env_hash_cache
-        if value is not None and now < expires:
+        if value is not None:
             return value
         value = await asyncio.to_thread(_compute_nodes_environment_hash)
         _env_hash_cache = (time.monotonic() + _ENV_HASH_TTL, value)
@@ -180,6 +198,18 @@ async def global_gzip_middleware(request: web.Request, handler):
                 response.headers.setdefault("Cache-Control", "private, max-age=31536000, immutable")
             elif isinstance(response, web.FileResponse):
                 response.headers.setdefault("Cache-Control", "private, no-cache")
+        elif path == "/" and not isinstance(response, web.FileResponse):
+            response.headers['Cache-Control'] = 'no-cache'
+            response.headers.pop('Pragma', None)
+            response.headers.pop('Expires', None)
+            body = getattr(response, 'body', None)
+            if body is not None:
+                if isinstance(body, str):
+                    body = body.encode('utf-8')
+                etag = hashlib.md5(body).hexdigest()
+                if request.headers.get('If-None-Match') == etag:
+                    return web.Response(status=304, headers={'ETag': etag, 'Cache-Control': 'no-cache'})
+                response.headers['ETag'] = etag
 
     # 劫持 1：精准篡改补全词库的 no-store 行为
     if ENABLE_EXPERIMENTAL_STATIC_CACHE and ("comfyui-custom-scripts/js/autocompleter.js" in request.path.lower()):
@@ -204,7 +234,11 @@ async def global_gzip_middleware(request: web.Request, handler):
         if filepath:
             filepath_str = str(filepath)
             is_view = request.path in ("/view", "/api/view")
-            is_extension_asset = "/extensions/" in filepath_str or "custom_nodes" in filepath_str
+            is_extension_asset = (
+                request.path.startswith("/extensions/")
+                or "/extensions/" in filepath_str
+                or "custom_nodes" in filepath_str
+            )
             is_nocache = ("nocache" in request.query) or any(request.path.startswith(x) for x in NO_CACHE_API_LIST)
             
             if (not ENABLE_EXTENSIONS_CACHE and is_extension_asset) or is_nocache:
@@ -213,7 +247,12 @@ async def global_gzip_middleware(request: web.Request, handler):
             if os.path.exists(filepath):
                 try:
                     if ENABLE_EXPERIMENTAL_STATIC_CACHE and not is_view:
-                        response.headers['Cache-Control'] = 'no-cache'
+                        if is_extension_asset:
+                            response.headers['Cache-Control'] = 'private, max-age=300, stale-while-revalidate=86400'
+                        elif request.path.startswith("/assets/") and HASHED_ASSET_RE.search(request.path):
+                            response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+                        else:
+                            response.headers['Cache-Control'] = 'no-cache'
                         
                     content_type, _ = mimetypes.guess_type(filepath_str)
                     if not content_type:
