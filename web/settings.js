@@ -4,6 +4,9 @@ import { api } from "../../../scripts/api.js";
 app.registerExtension({
     name: "FastLoad.Settings",
     async init() {
+        let enabledInitialized = false;
+        let extensionsInitialized = false;
+        let aggressiveInitialized = false;
         app.ui.settings.addSetting({
             id: "FastLoad.EnabledFastLoad",
             category: ["FastLoad", "General", "Enabled FastLoad"],
@@ -11,6 +14,10 @@ app.registerExtension({
             type: "boolean",
             defaultValue: true,
             onChange: async (value) => {
+                if (!enabledInitialized) {
+                    enabledInitialized = true;
+                    return;
+                }
                 try {
                     const response = await api.fetchApi("/fastload/config", {
                         method: "POST",
@@ -41,6 +48,10 @@ app.registerExtension({
             defaultValue: true,
             tooltip: "Cache Extension Scripts (Available only when Aggressive Caching is enabled)",
             onChange: async (value) => {
+                if (!extensionsInitialized) {
+                    extensionsInitialized = true;
+                    return;
+                }
                 try {
                     const response = await api.fetchApi("/fastload/config", {
                         method: "POST",
@@ -60,6 +71,10 @@ app.registerExtension({
             defaultValue: true,
             tooltip: "Maximize ComfyUI loading speed (experimental)",
             onChange: async (value) => {
+                if (!aggressiveInitialized) {
+                    aggressiveInitialized = true;
+                    return;
+                }
                 try {
                     const response = await api.fetchApi("/fastload/config", {
                         method: "POST",

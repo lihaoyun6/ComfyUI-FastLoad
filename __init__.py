@@ -68,8 +68,10 @@ TARGET_CACHE_ROUTES = {
     "/extensions", "/api/extensions"
 }
 ALLOWED_API_CACHE_PREFIXES = (
-    "/api/global_subgraphs/", "/global_subgraphs/", "/api/pysssss/autocomplete"
+    "/api/global_subgraphs", "/global_subgraphs",
+    "/api/pysssss/autocomplete", "/api/i18n"
 )
+SWR_CACHE_CONTROL = "private, max-age=300, stale-while-revalidate=86400"
 NO_CACHE_API_LIST = (
     "/api/userdata", "/apps", "/appbuilder/fast_object_info"
 )
@@ -183,7 +185,7 @@ async def global_gzip_middleware(request: web.Request, handler):
         
         if path.startswith(ALLOWED_API_CACHE_PREFIXES):
             if request.headers.get("If-None-Match") == _BOOT_SIGNATURE:
-                return web.Response(status=304, headers={'ETag': _BOOT_SIGNATURE, 'Cache-Control': 'no-cache'})
+                return web.Response(status=304, headers={'ETag': _BOOT_SIGNATURE, 'Cache-Control': SWR_CACHE_CONTROL})
         
     response = await handler(request)
     
@@ -191,7 +193,7 @@ async def global_gzip_middleware(request: web.Request, handler):
         path = request.path
         if path.startswith(ALLOWED_API_CACHE_PREFIXES):
             response.headers.setdefault('ETag', _BOOT_SIGNATURE)
-            response.headers.setdefault('Cache-Control', 'no-cache')
+            response.headers.setdefault('Cache-Control', SWR_CACHE_CONTROL)
         elif path in ("/view", "/api/view"):
             filename = request.query.get("filename", "")
             if filename.startswith("blake3:"):
@@ -216,13 +218,15 @@ async def global_gzip_middleware(request: web.Request, handler):
         if isinstance(response, web.FileResponse):
             filepath = getattr(response, '_path', None)
             if filepath and os.path.exists(filepath):
+                if request.headers.get("If-None-Match") == _BOOT_SIGNATURE:
+                    return web.Response(status=304, headers={'ETag': _BOOT_SIGNATURE, 'Cache-Control': SWR_CACHE_CONTROL})
                 with open(filepath, 'r', encoding='utf-8') as f:
                     js_content = f.read()
                 js_content = js_content.replace('"no-store"', '"no-cache"').replace("'no-store'", "'no-cache'")
                 new_resp = web.Response(
                     text=js_content, 
                     content_type='application/javascript',
-                    headers={'ETag': _BOOT_SIGNATURE, 'Cache-Control': 'no-cache'}
+                    headers={'ETag': _BOOT_SIGNATURE, 'Cache-Control': SWR_CACHE_CONTROL}
                 )
                 if "gzip" in request.headers.get("Accept-Encoding", "").lower():
                     new_resp.enable_compression()
@@ -235,7 +239,7 @@ async def global_gzip_middleware(request: web.Request, handler):
             filepath_str = str(filepath)
             is_view = request.path in ("/view", "/api/view")
             is_extension_asset = (
-                request.path.startswith("/extensions/")
+                request.path.startswith(("/extensions/", "/scripts/"))
                 or "/extensions/" in filepath_str
                 or "custom_nodes" in filepath_str
             )
@@ -248,7 +252,7 @@ async def global_gzip_middleware(request: web.Request, handler):
                 try:
                     if ENABLE_EXPERIMENTAL_STATIC_CACHE and not is_view:
                         if is_extension_asset:
-                            response.headers['Cache-Control'] = 'private, max-age=300, stale-while-revalidate=86400'
+                            response.headers['Cache-Control'] = SWR_CACHE_CONTROL
                         elif request.path.startswith("/assets/") and HASHED_ASSET_RE.search(request.path):
                             response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
                         else:
